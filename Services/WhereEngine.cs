@@ -25,6 +25,7 @@ public static class WhereEngine
     /// <param name="searchRules">Optional ordered search rules.</param>
     /// <param name="searchValueSelector">Returns the text value for a search rule.</param>
     /// <param name="searchOptions">Options controlling all text matching.</param>
+    /// <param name="cancellationToken">Cancels the operation while iterating the source.</param>
     /// <returns>Matching items in their original source order.</returns>
     public static IReadOnlyList<TItem> Apply<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
         this IEnumerable<TItem> source,
@@ -32,7 +33,7 @@ public static class WhereEngine
         Func<TItem, TFilterRule, bool> filterMatcher,
         IEnumerable<TSearchRule>? searchRules,
         Func<TItem, TSearchRule, string?> searchValueSelector,
-        SearchOptions? searchOptions = null)
+        SearchOptions? searchOptions = null, CancellationToken cancellationToken = default)
         where TFilterParameter : struct, Enum
         where TSearchParameter : struct, Enum
         where TFilterRule : FilterRule<TFilterParameter>
@@ -41,7 +42,7 @@ public static class WhereEngine
         ArgumentNullException.ThrowIfNull(searchValueSelector);
 
         return source.ApplyMany<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>
-            (filterRules,filterMatcher,searchRules,(item, rule) => [searchValueSelector(item, rule)], searchOptions);
+            (filterRules,filterMatcher,searchRules,(item, rule) => [searchValueSelector(item, rule)], searchOptions, cancellationToken);
     }
 
     /// <summary>
@@ -61,6 +62,7 @@ public static class WhereEngine
     /// <param name="searchRules">Optional ordered search rules.</param>
     /// <param name="searchValuesSelector">Returns all text values checked by one search rule.</param>
     /// <param name="searchOptions">Options controlling all text matching.</param>
+    /// <param name="cancellationToken">Cancels the operation while iterating the source.</param>
     /// <returns>Matching items in their original source order.</returns>
     public static IReadOnlyList<TItem> ApplyMany<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
         this IEnumerable<TItem> source,
@@ -68,7 +70,7 @@ public static class WhereEngine
         Func<TItem, TFilterRule, bool> filterMatcher,
         IEnumerable<TSearchRule>? searchRules,
         Func<TItem, TSearchRule, IEnumerable<string?>?> searchValuesSelector,
-        SearchOptions? searchOptions = null)
+        SearchOptions? searchOptions = null, CancellationToken cancellationToken = default)
         where TFilterParameter : struct, Enum
         where TSearchParameter : struct, Enum
         where TFilterRule : FilterRule<TFilterParameter>
@@ -83,18 +85,75 @@ public static class WhereEngine
 
         SearchOptions options = searchOptions ?? new SearchOptions();
 
-        return source.Where(item =>
+        List<TItem> result = [];
+        int scanned = 0;
+
+        foreach (TItem item in source)
         {
+            if ((++scanned & 0x3FF) == 0) cancellationToken.ThrowIfCancellationRequested();
+
             bool passesFilters = filters.Evaluate<TFilterRule, TFilterParameter>(rule => filterMatcher(item, rule), LogicalOperator.And);
-
-            if (!passesFilters) return false;
-
-            return searches.Evaluate<TSearchRule, TSearchParameter>(
+            
+            if (!passesFilters) continue;
+            if (searches.Length > 0 && !searches.Evaluate<TSearchRule, TSearchParameter>(
                 rule => searchValuesSelector(item, rule)?.Any(candidate => options.IsMatch(candidate, rule.SearchText!)) == true,
-                LogicalOperator.Or);
-        }).ToList();
+                LogicalOperator.Or)) continue;
+
+            result.Add(item);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return result;
     }
 
+    /// <summary>
+    /// Applies the current filter and search rules by compacting the supplied owned array in place.
+    /// The returned segment references the matching prefix; no second item collection is allocated.
+    /// </summary>
+    public static ArraySegment<TItem> ApplyManyInPlace<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+        TItem[] source,
+        IEnumerable<TFilterRule>? filterRules,
+        Func<TItem, TFilterRule, bool> filterMatcher,
+        IEnumerable<TSearchRule>? searchRules,
+        Func<TItem, TSearchRule, IEnumerable<string?>?> searchValuesSelector,
+        SearchOptions? searchOptions = null,
+        CancellationToken cancellationToken = default)
+        where TFilterParameter : struct, Enum
+        where TSearchParameter : struct, Enum
+        where TFilterRule : FilterRule<TFilterParameter>
+        where TSearchRule : SearchRule<TSearchParameter>
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(filterMatcher);
+        ArgumentNullException.ThrowIfNull(searchValuesSelector);
+
+        TFilterRule[] filters = filterRules?.ToArray() ?? [];
+        TSearchRule[] searches = searchRules?.Where(rule => !string.IsNullOrWhiteSpace(rule.SearchText)).ToArray() ?? [];
+        SearchOptions options = searchOptions ?? new SearchOptions();
+        int writeIndex = 0;
+
+        for (int readIndex = 0; readIndex < source.Length; readIndex++)
+        {
+            if ((readIndex & 0x3FF) == 0) cancellationToken.ThrowIfCancellationRequested();
+
+            TItem item = source[readIndex];
+
+            if (!filters.Evaluate<TFilterRule, TFilterParameter>(rule => filterMatcher(item, rule), LogicalOperator.And)) continue;
+            if (searches.Length > 0 && !searches.Evaluate<TSearchRule, TSearchParameter>(
+                rule => searchValuesSelector(item, rule)?.Any(candidate => options.IsMatch(candidate, rule.SearchText!)) == true,
+                LogicalOperator.Or)) continue;
+
+            source[writeIndex++] = item;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (writeIndex < source.Length) Array.Clear(source, writeIndex, source.Length - writeIndex);
+
+        return new ArraySegment<TItem>(source, 0, writeIndex);
+    }
+    
     private static bool Evaluate<TRule, TParameter>(
         this IReadOnlyList<TRule> rules,
         Func<TRule, bool> matcher,
@@ -206,6 +265,7 @@ public static class WhereEngine
             }
 
             if (to < left.Length) current[to + 1] = limit + 1;
+
             (previous, current) = (current, previous);
         }
 

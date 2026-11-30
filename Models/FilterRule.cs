@@ -24,6 +24,9 @@ public class FilterRule<TParameter> : WhereRule<TParameter> where TParameter : s
     /// </summary>
     public FilterRule() { }
 
+    /// <inheritdoc />
+    public override FilterRule<TParameter> Clone() => (FilterRule<TParameter>)MemberwiseClone();
+
     /// <summary>
     /// Initializes a filtering rule for a parameter, comparison value and optional operator.
     /// </summary>

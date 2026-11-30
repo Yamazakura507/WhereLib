@@ -63,4 +63,9 @@ public abstract class WhereRule<TParameter> : INotifyPropertyChanged where TPara
 
         return true;
     }
+
+    /// <summary>
+    /// Creates a shallow copy of this rule, preserving its runtime type.
+    /// </summary>
+    public virtual WhereRule<TParameter> Clone() => (WhereRule<TParameter>)MemberwiseClone();
 }

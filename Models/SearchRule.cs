@@ -24,6 +24,9 @@ public class SearchRule<TParameter> : WhereRule<TParameter> where TParameter : s
     /// </summary>
     public SearchRule() { }
 
+    /// <inheritdoc />
+    public override SearchRule<TParameter> Clone() => (SearchRule<TParameter>)MemberwiseClone();
+
     /// <summary>
     /// Initializes a search rule for a parameter, query text and optional operator.
     /// </summary>
