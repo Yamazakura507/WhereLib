@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text;
 using WhereLib.Enums;
 using WhereLib.Models;
 
@@ -82,9 +84,7 @@ public static class WhereEngine
 
         TFilterRule[] filters = filterRules?.ToArray() ?? [];
         TSearchRule[] searches = searchRules?.Where(rule => !string.IsNullOrWhiteSpace(rule.SearchText)).ToArray() ?? [];
-
         SearchOptions options = searchOptions ?? new SearchOptions();
-
         List<TItem> result = [];
         int scanned = 0;
 
@@ -167,9 +167,11 @@ public static class WhereEngine
 
         for (int index = 0; index < rules.Count - 1; index++)
         {
-            bool next = matcher(rules[index + 1]);
             LogicalOperator @operator = rules[index].Operator ?? defaultOperator;
 
+            if (@operator == LogicalOperator.And ? !result : result) continue;
+
+            bool next = matcher(rules[index + 1]);
             result = @operator == LogicalOperator.And ? result && next : result || next;
         }
 
@@ -181,94 +183,141 @@ public static class WhereEngine
     /// </summary>
     public static bool IsMatch(this SearchOptions options, string? candidate, string query)
     {
-        ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(query);
 
         if (candidate is null) return false;
 
-        string value = options.IsCaseSensitive ? candidate : candidate.ToUpperInvariant();
-        string search = options.IsCaseSensitive ? query : query.ToUpperInvariant();
+        StringComparison comparison = options.IsCaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
         return options.Mode switch
         {
-            SearchMode.Contains when options.IsStrict => string.Equals(value, search, StringComparison.Ordinal),
-            SearchMode.Contains => value.Contains(search, StringComparison.Ordinal),
-            SearchMode.Levenshtein => value.MatchesLevenshtein(search, options.MaxLevenshteinDistance, options.IsStrict),
+            SearchMode.Contains when options.IsStrict => string.Equals(candidate, query, comparison),
+            SearchMode.Contains => candidate.Contains(query, comparison),
+            SearchMode.Levenshtein => MatchesLevenshtein(
+                candidate, query, options.MaxLevenshteinDistance, options.IsStrict, ignoreCase: !options.IsCaseSensitive),
             _ => throw new ArgumentOutOfRangeException(nameof(options.Mode), options.Mode, "Unsupported search mode.")
         };
     }
 
-    private static bool MatchesLevenshtein(this string candidate, string query, int maxDistance, bool strict)
+    private static bool MatchesLevenshtein(string candidate, string query, int maxDistance, bool strict, bool ignoreCase)
     {
-        if (strict) return LevenshteinDistance(query.AsSpan(), candidate.AsSpan(), maxDistance) <= maxDistance;
-        if (query.Length == 0) return true;
-        if (candidate.Length == 0) return false;
+        Rune[] candidateBuffer = ArrayPool<Rune>.Shared.Rent(Math.Max(1, candidate.Length));
+        Rune[] queryBuffer = ArrayPool<Rune>.Shared.Rent(Math.Max(1, query.Length));
 
-        int minimumLength = Math.Max(1, query.Length - maxDistance);
-
-        if (candidate.Length < minimumLength) return false;
-
-        int[] previous = new int[query.Length + 1];
-        int[] current = new int[query.Length + 1];
-
-        for (int queryIndex = 0; queryIndex <= query.Length; queryIndex++) previous[queryIndex] = queryIndex;
-
-        for (int candidateIndex = 0; candidateIndex < candidate.Length; candidateIndex++)
+        try
         {
-            current[0] = 0;
+            int candidateLength = CopyRunes(candidate, candidateBuffer, ignoreCase);
+            int queryLength = CopyRunes(query, queryBuffer, ignoreCase);
+            ReadOnlySpan<Rune> candidateRunes = candidateBuffer.AsSpan(0, candidateLength);
+            ReadOnlySpan<Rune> queryRunes = queryBuffer.AsSpan(0, queryLength);
 
-            for (int queryIndex = 1; queryIndex <= query.Length; queryIndex++)
+            if (strict) return LevenshteinDistance(queryRunes, candidateRunes, maxDistance) <= maxDistance;
+            if (queryLength == 0) return true;
+            if (candidateLength == 0) return false;
+
+            int minimumLength = Math.Max(1, queryLength - maxDistance);
+
+            if (candidateLength < minimumLength) return false;
+
+            int bufferLength = queryLength + 1;
+            int[] previous = ArrayPool<int>.Shared.Rent(bufferLength);
+            int[] current = ArrayPool<int>.Shared.Rent(bufferLength);
+
+            try
             {
-                int substitutionCost = candidate[candidateIndex] == query[queryIndex - 1] ? 0 : 1;
-                current[queryIndex] = Math.Min(
-                    Math.Min(current[queryIndex - 1] + 1, previous[queryIndex] + 1),
-                    previous[queryIndex - 1] + substitutionCost);
+                previous.AsSpan(0, bufferLength).Clear();
+                current.AsSpan(0, bufferLength).Clear();
+
+                for (int queryIndex = 0; queryIndex <= queryLength; queryIndex++) previous[queryIndex] = queryIndex;
+                for (int candidateIndex = 0; candidateIndex < candidateLength; candidateIndex++)
+                {
+                    current[0] = 0;
+
+                    for (int queryIndex = 1; queryIndex <= queryLength; queryIndex++)
+                    {
+                        int substitutionCost = candidateRunes[candidateIndex] == queryRunes[queryIndex - 1] ? 0 : 1;
+                        current[queryIndex] = Math.Min(
+                            Math.Min(current[queryIndex - 1] + 1, previous[queryIndex] + 1),
+                            previous[queryIndex - 1] + substitutionCost);
+                    }
+
+                    if (candidateIndex + 1 >= minimumLength && current[queryLength] <= maxDistance) return true;
+
+                    (previous, current) = (current, previous);
+                }
+
+                return false;
             }
-
-            if (candidateIndex + 1 >= minimumLength && current[query.Length] <= maxDistance) return true;
-
-            (previous, current) = (current, previous);
+            finally
+            {
+                ArrayPool<int>.Shared.Return(previous);
+                ArrayPool<int>.Shared.Return(current);
+            }
         }
-
-        return false;
+        finally
+        {
+            ArrayPool<Rune>.Shared.Return(candidateBuffer);
+            ArrayPool<Rune>.Shared.Return(queryBuffer);
+        }
     }
 
-    private static int LevenshteinDistance(ReadOnlySpan<char> left, ReadOnlySpan<char> right, int limit)
+    private static int CopyRunes(string value, Span<Rune> destination, bool ignoreCase)
+    {
+        int count = 0;
+
+        foreach (Rune rune in value.EnumerateRunes()) destination[count++] = ignoreCase ? Rune.ToUpperInvariant(rune) : rune;
+
+        return count;
+    }
+
+    private static int LevenshteinDistance(ReadOnlySpan<Rune> left, ReadOnlySpan<Rune> right, int limit)
     {
         if (Math.Abs(left.Length - right.Length) > limit) return limit + 1;
         if (left.Length > right.Length)
         {
-            ReadOnlySpan<char> temporary = left;
+            ReadOnlySpan<Rune> temporary = left;
             left = right;
             right = temporary;
         }
 
-        int[] previous = new int[left.Length + 1];
-        int[] current = new int[left.Length + 1];
+        int bufferLength = left.Length + 1;
+        int[] previous = ArrayPool<int>.Shared.Rent(bufferLength);
+        int[] current = ArrayPool<int>.Shared.Rent(bufferLength);
 
-        for (int index = 0; index <= left.Length; index++) previous[index] = index;
-
-        for (int rightIndex = 1; rightIndex <= right.Length; rightIndex++)
+        try
         {
-            int from = Math.Max(1, rightIndex - limit);
-            int to = Math.Min(left.Length, rightIndex + limit);
-            current[0] = rightIndex;
+            previous.AsSpan(0, bufferLength).Clear();
+            current.AsSpan(0, bufferLength).Clear();
 
-            if (from > 1) current[from - 1] = limit + 1;
-
-            for (int leftIndex = from; leftIndex <= to; leftIndex++)
+            for (int index = 0; index <= left.Length; index++) previous[index] = index;
+            for (int rightIndex = 1; rightIndex <= right.Length; rightIndex++)
             {
-                int substitutionCost = left[leftIndex - 1] == right[rightIndex - 1] ? 0 : 1;
-                current[leftIndex] = Math.Min(
-                    Math.Min(current[leftIndex - 1] + 1, previous[leftIndex] + 1),
-                    previous[leftIndex - 1] + substitutionCost);
+                int from = Math.Max(1, rightIndex - limit);
+                int to = Math.Min(left.Length, rightIndex + limit);
+                current[0] = rightIndex;
+
+                if (from > 1) current[from - 1] = limit + 1;
+
+                for (int leftIndex = from; leftIndex <= to; leftIndex++)
+                {
+                    int substitutionCost = left[leftIndex - 1] == right[rightIndex - 1] ? 0 : 1;
+                    current[leftIndex] = Math.Min(
+                        Math.Min(current[leftIndex - 1] + 1, previous[leftIndex] + 1),
+                        previous[leftIndex - 1] + substitutionCost);
+                }
+
+                if (to < left.Length) current[to + 1] = limit + 1;
+
+                (previous, current) = (current, previous);
             }
 
-            if (to < left.Length) current[to + 1] = limit + 1;
-
-            (previous, current) = (current, previous);
+            return previous[left.Length];
         }
-
-        return previous[left.Length];
+        finally
+        {
+            ArrayPool<int>.Shared.Return(previous);
+            ArrayPool<int>.Shared.Return(current);
+        }
     }
 }
