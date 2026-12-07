@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using WhereLib.Enums;
 using WhereLib.Models;
+using WhereLib.Interfaces;
 
 namespace WhereLib.Services;
 
@@ -41,10 +42,12 @@ public static class WhereEngine
         where TFilterRule : FilterRule<TFilterParameter>
         where TSearchRule : SearchRule<TSearchParameter>
     {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(filterMatcher);
         ArgumentNullException.ThrowIfNull(searchValueSelector);
 
-        return source.ApplyMany<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>
-            (filterRules,filterMatcher,searchRules,(item, rule) => [searchValueSelector(item, rule)], searchOptions, cancellationToken);
+        return source.ApplyCore<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+            filterRules, filterMatcher, searchRules, searchValueSelector, null, searchOptions, cancellationToken);
     }
 
     /// <summary>
@@ -82,29 +85,8 @@ public static class WhereEngine
         ArgumentNullException.ThrowIfNull(filterMatcher);
         ArgumentNullException.ThrowIfNull(searchValuesSelector);
 
-        TFilterRule[] filters = filterRules?.ToArray() ?? [];
-        TSearchRule[] searches = searchRules?.Where(rule => !string.IsNullOrWhiteSpace(rule.SearchText)).ToArray() ?? [];
-        SearchOptions options = searchOptions ?? new SearchOptions();
-        List<TItem> result = [];
-        int scanned = 0;
-
-        foreach (TItem item in source)
-        {
-            if ((++scanned & 0x3FF) == 0) cancellationToken.ThrowIfCancellationRequested();
-
-            bool passesFilters = filters.Evaluate<TFilterRule, TFilterParameter>(rule => filterMatcher(item, rule), LogicalOperator.And);
-            
-            if (!passesFilters) continue;
-            if (searches.Length > 0 && !searches.Evaluate<TSearchRule, TSearchParameter>(
-                rule => searchValuesSelector(item, rule)?.Any(candidate => options.IsMatch(candidate, rule.SearchText!)) == true,
-                LogicalOperator.Or)) continue;
-
-            result.Add(item);
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        return result;
+        return source.ApplyCore<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+            filterRules, filterMatcher, searchRules, null, searchValuesSelector, searchOptions, cancellationToken);
     }
 
     /// <summary>
@@ -112,7 +94,7 @@ public static class WhereEngine
     /// The returned segment references the matching prefix; no second item collection is allocated.
     /// </summary>
     public static ArraySegment<TItem> ApplyManyInPlace<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
-        TItem[] source,
+        this TItem[] source,
         IEnumerable<TFilterRule>? filterRules,
         Func<TItem, TFilterRule, bool> filterMatcher,
         IEnumerable<TSearchRule>? searchRules,
@@ -129,7 +111,7 @@ public static class WhereEngine
         ArgumentNullException.ThrowIfNull(searchValuesSelector);
 
         TFilterRule[] filters = filterRules?.ToArray() ?? [];
-        TSearchRule[] searches = searchRules?.Where(rule => !string.IsNullOrWhiteSpace(rule.SearchText)).ToArray() ?? [];
+        TSearchRule[] searches = searchRules.ActiveSearches<TSearchParameter, TSearchRule>();
         SearchOptions options = searchOptions ?? new SearchOptions();
         int writeIndex = 0;
 
@@ -139,10 +121,8 @@ public static class WhereEngine
 
             TItem item = source[readIndex];
 
-            if (!filters.Evaluate<TFilterRule, TFilterParameter>(rule => filterMatcher(item, rule), LogicalOperator.And)) continue;
-            if (searches.Length > 0 && !searches.Evaluate<TSearchRule, TSearchParameter>(
-                rule => searchValuesSelector(item, rule)?.Any(candidate => options.IsMatch(candidate, rule.SearchText!)) == true,
-                LogicalOperator.Or)) continue;
+            if (!item.Passes<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+                    filters, filterMatcher, searches, null, searchValuesSelector, options)) continue;
 
             source[writeIndex++] = item;
         }
@@ -153,25 +133,88 @@ public static class WhereEngine
 
         return new ArraySegment<TItem>(source, 0, writeIndex);
     }
-    
-    private static bool Evaluate<TRule, TParameter>(
-        this IReadOnlyList<TRule> rules,
-        Func<TRule, bool> matcher,
-        LogicalOperator defaultOperator)
+
+    private static IReadOnlyList<TItem> ApplyCore<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+        this IEnumerable<TItem> source,
+        IEnumerable<TFilterRule>? filterRules,
+        Func<TItem, TFilterRule, bool> filterMatcher,
+        IEnumerable<TSearchRule>? searchRules,
+        Func<TItem, TSearchRule, string?>? singleSelector,
+        Func<TItem, TSearchRule, IEnumerable<string?>?>? manySelector,
+        SearchOptions? searchOptions,
+        CancellationToken cancellationToken)
+        where TFilterParameter : struct, Enum
+        where TSearchParameter : struct, Enum
+        where TFilterRule : FilterRule<TFilterParameter>
+        where TSearchRule : SearchRule<TSearchParameter>
+    {
+        TFilterRule[] filters = filterRules?.ToArray() ?? [];
+        TSearchRule[] searches = searchRules.ActiveSearches<TSearchParameter, TSearchRule>();
+        SearchOptions options = searchOptions ?? new SearchOptions();
+        List<TItem> result = [];
+        int scanned = 0;
+
+        foreach (TItem item in source)
+        {
+            if ((++scanned & 0x3FF) == 0) cancellationToken.ThrowIfCancellationRequested();
+            if (item.Passes<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+                    filters, filterMatcher, searches, singleSelector, manySelector, options)) result.Add(item);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return result;
+    }
+
+    private static TSearchRule[] ActiveSearches<TSearchParameter, TSearchRule>(this IEnumerable<TSearchRule>? searchRules)
+        where TSearchParameter : struct, Enum
+        where TSearchRule : SearchRule<TSearchParameter>
+        => searchRules?.Where(rule => !string.IsNullOrWhiteSpace(rule.SearchText)).ToArray() ?? [];
+
+    /// <summary>
+    /// The per-item path below is allocation free: matchers are structs handed to a generic chain evaluator,
+    /// so no closure, delegate or temporary array is created for any item or rule.
+    /// </summary>
+    private static bool Passes<TItem, TFilterParameter, TSearchParameter, TFilterRule, TSearchRule>(
+        this TItem item,
+        TFilterRule[] filters,
+        Func<TItem, TFilterRule, bool> filterMatcher,
+        TSearchRule[] searches,
+        Func<TItem, TSearchRule, string?>? singleSelector,
+        Func<TItem, TSearchRule, IEnumerable<string?>?>? manySelector,
+        SearchOptions options)
+        where TFilterParameter : struct, Enum
+        where TSearchParameter : struct, Enum
+        where TFilterRule : FilterRule<TFilterParameter>
+        where TSearchRule : SearchRule<TSearchParameter>
+    {
+        if (!filters.Evaluate<TFilterRule, TFilterParameter, FilterMatcher<TItem, TFilterRule>>(
+                new FilterMatcher<TItem, TFilterRule>(item, filterMatcher), LogicalOperator.And)) return false;
+
+        return searches.Length == 0 || searches.Evaluate<TSearchRule, TSearchParameter, SearchMatcher<TItem, TSearchRule, TSearchParameter>>(
+           new SearchMatcher<TItem, TSearchRule, TSearchParameter>(item, options, singleSelector, manySelector), LogicalOperator.Or);
+    }
+
+    /// <summary>
+    /// Folds rule results left to right: the operator of rule N joins rule N to rule N + 1, and rules whose
+    /// outcome cannot change the result (AND after false, OR after true) are not evaluated.
+    /// </summary>
+    private static bool Evaluate<TRule, TParameter, TMatcher>(this TRule[] rules, in TMatcher matcher, LogicalOperator defaultOperator)
         where TRule : WhereRule<TParameter>
         where TParameter : struct, Enum
+        where TMatcher : struct, IRuleMatcher<TRule>
     {
-        if (rules.Count == 0) return true;
+        if (rules.Length == 0) return true;
 
-        bool result = matcher(rules[0]);
+        bool result = matcher.Matches(rules[0]);
 
-        for (int index = 0; index < rules.Count - 1; index++)
+        for (int index = 0; index < rules.Length - 1; index++)
         {
             LogicalOperator @operator = rules[index].Operator ?? defaultOperator;
 
             if (@operator == LogicalOperator.And ? !result : result) continue;
 
-            bool next = matcher(rules[index + 1]);
+            bool next = matcher.Matches(rules[index + 1]);
             result = @operator == LogicalOperator.And ? result && next : result || next;
         }
 
@@ -194,25 +237,25 @@ public static class WhereEngine
         {
             SearchMode.Contains when options.IsStrict => string.Equals(candidate, query, comparison),
             SearchMode.Contains => candidate.Contains(query, comparison),
-            SearchMode.Levenshtein => MatchesLevenshtein(
-                candidate, query, options.MaxLevenshteinDistance, options.IsStrict, ignoreCase: !options.IsCaseSensitive),
+            SearchMode.Levenshtein => candidate.MatchesLevenshtein(
+                query, options.MaxLevenshteinDistance, options.IsStrict, ignoreCase: !options.IsCaseSensitive),
             _ => throw new ArgumentOutOfRangeException(nameof(options.Mode), options.Mode, "Unsupported search mode.")
         };
     }
 
-    private static bool MatchesLevenshtein(string candidate, string query, int maxDistance, bool strict, bool ignoreCase)
+    private static bool MatchesLevenshtein(this string candidate, string query, int maxDistance, bool strict, bool ignoreCase)
     {
         Rune[] candidateBuffer = ArrayPool<Rune>.Shared.Rent(Math.Max(1, candidate.Length));
         Rune[] queryBuffer = ArrayPool<Rune>.Shared.Rent(Math.Max(1, query.Length));
 
         try
         {
-            int candidateLength = CopyRunes(candidate, candidateBuffer, ignoreCase);
-            int queryLength = CopyRunes(query, queryBuffer, ignoreCase);
+            int candidateLength = candidate.CopyRunes(candidateBuffer, ignoreCase);
+            int queryLength = query.CopyRunes(queryBuffer, ignoreCase);
             ReadOnlySpan<Rune> candidateRunes = candidateBuffer.AsSpan(0, candidateLength);
             ReadOnlySpan<Rune> queryRunes = queryBuffer.AsSpan(0, queryLength);
 
-            if (strict) return LevenshteinDistance(queryRunes, candidateRunes, maxDistance) <= maxDistance;
+            if (strict) return queryRunes.LevenshteinDistance(candidateRunes, maxDistance) <= maxDistance;
             if (queryLength == 0) return true;
             if (candidateLength == 0) return false;
 
@@ -262,7 +305,7 @@ public static class WhereEngine
         }
     }
 
-    private static int CopyRunes(string value, Span<Rune> destination, bool ignoreCase)
+    private static int CopyRunes(this string value, Span<Rune> destination, bool ignoreCase)
     {
         int count = 0;
 
@@ -271,7 +314,7 @@ public static class WhereEngine
         return count;
     }
 
-    private static int LevenshteinDistance(ReadOnlySpan<Rune> left, ReadOnlySpan<Rune> right, int limit)
+    private static int LevenshteinDistance(this ReadOnlySpan<Rune> left, ReadOnlySpan<Rune> right, int limit)
     {
         if (Math.Abs(left.Length - right.Length) > limit) return limit + 1;
         if (left.Length > right.Length)
